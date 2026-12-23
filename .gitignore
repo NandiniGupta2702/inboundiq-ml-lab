@@ -1,0 +1,19 @@
+# Virtual environments, Python cache and notebook checkpoints
+.venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# Keep the output folders, not generated datasets, models or reports.
+/data/**
+!/data/raw/
+!/data/processed/
+!/data/raw/.gitkeep
+!/data/processed/.gitkeep
+/artifacts/**
+!/artifacts/models/
+!/artifacts/evaluation_results/
+!/artifacts/models/.gitkeep
+!/artifacts/evaluation_results/.gitkeep
+/reports/*
+!/reports/.gitkeep

@@ -5,7 +5,6 @@ from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
 
 import joblib
 import numpy as np
@@ -14,7 +13,7 @@ import pandas as pd
 from src.evaluation.classification_metrics import classification_scores
 from src.evaluation.model_comparison import select_model
 from src.evaluation.regression_metrics import regression_scores
-from src.models.po_training import RUNS, Run, split_examples, train_and_save
+from src.models.po_training import RUNS, split_examples, train_and_save
 from src.models.predict import main as predict_main, predict_examples
 from src.preprocessing.feature_engineering import TASKS
 
@@ -63,25 +62,29 @@ class TrainingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "correct side of prediction"):
             split_examples(frame, run)
 
+    def test_all_po_training_runs_use_catboost_only(self):
+        for task in ("delay_classifier", "delay_regressor", "quantity_regressor", "eta_regressor"):
+            with self.subTest(task=task):
+                self.assertEqual(RUNS[task].candidates, ("CatBoost",))
+
     def test_training_fit_is_train_only_and_loaded_cli_uses_test_rows(self):
         with TemporaryDirectory() as directory:
             folder = Path(directory)
             self.examples().to_csv(folder / "ml_delay_classification.csv", index=False)
-            run = Run("delay_classification", ("LogisticRegression", "RandomForest"))
-            with patch.dict(RUNS, {"delay_classifier": run}), redirect_stdout(StringIO()):
+            with redirect_stdout(StringIO()):
                 table = train_and_save("delay_classifier", folder, folder, folder)
-            self.assertTrue(table.loc[table.baseline, "selected"].item())
+            self.assertEqual(table.model.tolist(), ["CatBoost"])
+            self.assertTrue(table.loc[table.selected, "selected"].item())
+            self.assertFalse(table.baseline.any())
             self.assertEqual(table.loc[table.selected, "f1"].item(), 1)
             bundle = joblib.load(folder / "delay_classifier.joblib")
-            numeric = bundle["model"].named_steps["prepare"].named_transformers_["numeric"]
-            self.assertIn(.7, numeric.named_steps["missing"].statistics_)
+            self.assertEqual(bundle["algorithm"], "CatBoost")
             self.assertIn("ordered_cases", pd.read_csv(folder / "delay_classifier_feature_importance.csv").feature.tolist())
             scores = pd.read_csv(folder / "delay_classifier_test_scores.csv")
-            for name in run.candidates:
-                held_out = scores.loc[scores.model.eq(name)]
-                self.assertEqual(held_out.po_line_id.tolist(), list(range(28, 36)))
-                self.assertEqual(held_out.actual.tolist(), [0, 1] * 4)
-                self.assertTrue(held_out.probability_late.between(0, 1).all())
+            self.assertEqual(scores.model.unique().tolist(), ["CatBoost"])
+            self.assertEqual(scores.po_line_id.tolist(), list(range(28, 36)))
+            self.assertEqual(scores.actual.tolist(), [0, 1] * 4)
+            self.assertTrue(scores.probability_late.between(0, 1).all())
             _, _, samples = predict_examples("delay_classifier", folder, folder, 2)
             self.assertEqual(samples.po_line_id.tolist(), [28, 29])
             self.assertEqual(samples.predicted.tolist(), samples.actual.tolist())

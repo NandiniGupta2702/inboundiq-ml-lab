@@ -114,7 +114,7 @@ Import-Csv .\data\processed\inbound_forecasts.csv | Select-Object -First 5
 python -m unittest discover -s tests
 ```
 
-A **snapshot** is a saved view of what the planner could see at a cutoff. An ASN uploaded after that cutoff cannot change the saved forecast. For each weekly target date (September 23, 2024 through January 27, 2025), the lab saves cutoffs at 6 p.m. local time **one and seven calendar days before** the target. At each cutoff it shows four views: **planning** (plans, open orders and history), **confirmation** (adds acknowledgements), **shipment** (adds ASNs and ETAs), and **dock** (adds bookings and capacity). Using the same cutoff for the four views lets you see what each extra source contributes.
+A **snapshot** is a saved view of what the planner could see at a cutoff. An ASN uploaded after that cutoff cannot change the saved forecast. By default, the target date is the 15th of each month from January 2023 through December 2025. For each target date, the lab saves forecasts **one and seven calendar days ahead**, with four views at each cutoff: **planning** (plans, open orders and history), **confirmation** (adds acknowledgements), **shipment** (adds ASNs and ETAs), and **dock** (adds bookings and capacity). This creates 288 snapshots and 17,280 DC/category forecast rows. Using the same cutoff for the four views lets you see what each extra source contributes.
 
 **Count cases once.** If a line has 1,000 ordered, 900 acknowledged and 700 shipped, there are 700 shipped, 200 acknowledged but unshipped, and 100 still unconfirmed—not 2,600. If the last 100 are weighted at 50% and the first two portions at 100%, the estimate is 950. If 300 shipped cases are already received, only 400 of those 700 are still inbound. If that order came from a 1,200-case plan, only the 200 not allocated to the PO are additional planned cases.
 
@@ -134,12 +134,7 @@ The baseline writes these local CSVs to `data/processed/`:
 
 The CLI reports **dock-stage** results separately at 1 and 7 days so the same outcome is not counted four times. **WMAPE** is total absolute error divided by total actual cases; **MAPE** averages percentage errors only where actual cases were nonzero; **MAD** is the average absolute miss in cases; **signed bias** is forecast minus actual (positive means overforecast). The validator rebuilds the visible ledger and reconciles capacity and scores against the source data.
 
-| Dock-stage horizon | WMAPE before → after | Total signed bias before → after |
-| --- | ---: | ---: |
-| 1 day | 392.91% → 154.18% | +180,992 → +14,232 cases |
-| 7 days | 159.41% → 158.16% | +9,822 → +8,067 cases |
-
-The corrected seeded run has **143 nonzero receipt outcomes out of 900** per horizon, **19 capacity breaches**, and **19 suggestions**. Both horizons still miss by more cases in absolute terms than the total volume received. The DC × date × category grid is sparse, planned cases may never turn into POs, and even an accurate arrival estimate can be a day off for a posted GRN. The [forecast diagnosis](docs/revised_data_architecture.md#phase-4-forecast-diagnosis) shows the comparison on unchanged source data as well.
+The exact accuracy and capacity results depend on the generated data and code version. The baseline command prints dock-stage accuracy; its forecast rows and matched actuals are saved in `data/processed/forecast_accuracy.csv`. The DC × date × category grid is sparse, planned cases may never turn into POs, and even an accurate arrival estimate can be a day off for a posted GRN. The [forecast diagnosis](docs/revised_data_architecture.md#phase-4-forecast-diagnosis) explains earlier comparisons and their data schedule.
 
 ## Revised Phase 5: Prepare features and targets without training
 
@@ -168,12 +163,9 @@ Each CSV carries a `split` column: **train** first, then **validation**, then **
 
 ## Revised Phase 6: Train and test the PO models
 
-On a fresh clone, install the requirements, activate the virtual environment, then run these PowerShell commands from the project root. If you already ran Phase 5, start with the four training commands.
+After Phase 5 has completed and its feature-data validation passes, run the four PowerShell commands below from the project root. They train CatBoost for each PO task; they do not regenerate the data or features.
 
 ```powershell
-python -m src.data_generation.generate_data
-python -m src.forecasting.baseline
-python -m src.preprocessing.feature_engineering
 python -m src.models.delay_classification
 python -m src.models.delay_regression
 python -m src.models.quantity_prediction
@@ -191,9 +183,9 @@ python -m src.models.predict --task eta_regressor --n 5
 
 The CLI shows predicted and actual values side by side. For the classifier, `1` means late, `0` means on time or early, and `probability_late` is the model's score used at a fixed 0.50 decision threshold. The other commands predict days late, total received cases, and days in transit. For an arrival estimate, add predicted transit days to the dispatch date.
 
-The trainers fit models **and** preprocessing on train rows, select by validation F1 (classifier) or validation MAE (regressors), then score every candidate on the chronological test rows. They do not pick the winner from the test table or refit on test rows. Logistic and linear baselines scale numerical inputs and one-hot encode categories such as supplier ID. CatBoost reads the category labels directly. Random Forest is the reference for delay-days regression.
+Each of the four PO trainers fits **CatBoost only** on the training rows. Validation results are reported, but there is no candidate-model selection. The trained CatBoost model is then evaluated once on the held-out chronological test rows; the test set is not used for fitting or selection. CatBoost reads category labels such as supplier IDs directly.
 
-Each trainer writes a `*_comparison.csv` and `*_feature_importance.csv` to `artifacts/evaluation_results/`, plus a `.joblib` file for the validation winner to `artifacts/models/`. The saved file includes the model, preprocessing and feature order; rerunning prediction does not retrain. These files are local and Git-ignored. Only load Joblib files you trust.
+Each trainer writes a one-model score table (`*_comparison.csv`) and `*_feature_importance.csv` to `artifacts/evaluation_results/`, plus the trained CatBoost model as a `.joblib` file under `artifacts/models/`. The saved file includes the model, preprocessing and feature order; rerunning prediction does not retrain. These files are local and Git-ignored. Only load Joblib files you trust.
 
 | Metric | How to read it |
 | --- | --- |
@@ -215,27 +207,37 @@ python -m src.models.dc_inbound_forecast
 python -m src.models.predict --task dc_inbound_forecaster --n 5
 ```
 
-The prediction command shows the **selected model's prediction, the Phase 4 rule forecast, and the actual posted cases** for the same held-out rows. The selected model can be one of the ML models or a time-series model. Each row represents one DC × date × category × snapshot. The stage matters because a planning view has fewer facts than a shipment or dock view. The horizon matters because a forecast made seven days out has less recent information than one made the day before. Training uses only the Phase 5 feature allowlist and the original chronological splits; the rule forecast itself is a feature. No posted target-day receipts or actual arrival dates are model inputs.
+The prediction command shows the **selected model's prediction, the rule forecast, both CatBoost and Holt-Winters predictions, and actual posted cases** for the same held-out rows. Each row represents one DC × date × category × snapshot. The stage matters because a planning view has fewer facts than a shipment or dock view. The horizon matters because a forecast made seven days out has less recent information than one made the day before. CatBoost uses the Phase 5 feature allowlist and original chronological splits; Holt-Winters uses daily history visible before each prediction cutoff. No posted target-day receipts or actual arrival dates are model inputs.
 
-The trainer compares Linear Regression, Random Forest, HistGradientBoosting, CatBoost and XGBoost with Seasonal Naive, additive-weekly Holt-Winters, weekly-seasonal SARIMAX, and Prophet. Holt-Winters uses an additive damped trend with fixed smoothing values (alpha 0.2, beta 0.05, gamma 0.1, damping 0.98); Prophet uses additive weekly seasonality without yearly seasonality. The statistical candidates are refit at each forecast cutoff using daily actuals only through the last fully completed day; Seasonal Naive uses the most recent prior observation for the target weekday. All candidates use the same T-1/T-7 validation and test rows, including the same snapshot stages. Selection uses validation MAE only; MAE, RMSE, WMAPE, and mean signed bias are reported for validation and test, and the test split is not used to select the winner. The rule forecast remains an unchanged comparison. The selected model is saved to `artifacts/models/dc_inbound_forecaster.joblib` with its comparison, breakdown, and feature-importance CSVs under `artifacts/evaluation_results/`.
+The trainer compares only **CatBoost and Holt-Winters**; the Phase 4 rule forecast remains a non-selectable reference. CatBoost is trained once on supervised training rows, and its validation learning curve and native feature importance are saved. Holt-Winters uses an additive damped trend and weekly seasonality with fixed smoothing values (alpha 0.2, beta 0.05, gamma 0.1, damping 0.98); it is refit at each validation/test origin using complete daily history available before the cutoff. Both models use identical chronological validation and test rows with the same T-1/T-7 horizons and snapshot stages. Selection uses validation MAE only; the untouched test split reports MAE, RMSE, WMAPE, bias and fit time separately for both candidates and the rule.
+
+The default forecast schedule samples the 15th of every month from January 2023 through December 2025, covering normal and November–December peak periods. Training and evaluation save both candidate artifacts and paired validation/test predictions, not just the selected model. The prediction CSV includes DC, date, category, stage, horizon, actual cases, rule forecast, both predictions and their errors. The model comparison also saves DC/category/horizon/season/spike slices, CatBoost learning and feature-importance data, Holt-Winters fitted components and fit diagnostics.
+
+To create the detailed comparison report and charts without running PO-level models:
+
+```powershell
+python -m src.evaluation.run_all_evaluation --dc-inbound-only
+```
+
+Outputs include `reports/dc_inbound_evaluation_report.md` and figures for actual-vs-predicted values, side-by-side metrics and training time, error distributions, segment/season accuracy, CatBoost learning/importance and Holt-Winters components. The command trains only DC inbound artifacts if they are missing.
 
 - **MAE** is the average absolute miss in cases per forecast row. **WMAPE** is total absolute misses divided by total actual cases; the CSV stores a ratio. Either can improve without making the model useful on busy days.
 - A covered day with **zero posted cases is a real zero**, not missing data. Report all rows to count false volume on those days, and nonzero-only rows separately to see how often the model under- or overforecasts actual arrivals. The breakdown includes both populations by stage, horizon, and stage × horizon. A percentage error is undefined when the group has no actual volume.
 - **Total signed bias** adds predicted minus actual cases over scored snapshot rows. Opposite errors can cancel, so check it alongside WMAPE and MAE. An overall result scores multiple snapshots of each outcome; it is not the total amount received by the warehouse. For an operational view, use one stage and horizon at a time.
 
-In the recorded seeded run, SARIMAX was selected by validation MAE (460.14 cases). On the untouched test rows, SARIMAX scored MAE 472.72, RMSE 671.65, and WMAPE 61.08%, versus the rule's 576.62, 803.12, and 74.51%. SARIMAX's mean signed bias was -229.34 cases per row, compared with -168.55 for the rule, so it underforecast more on net. These are example results from that run; generated data and outputs are not committed, so rerunning the fixed-seed pipeline regenerates them. Compare all four metrics and retain the rule as a reference; the test set is for evaluation, not model selection.
+Results from the earlier multi-candidate experiment are not comparable to the current CatBoost/Holt-Winters backtest and are intentionally not repeated here. Use the generated comparison report for the current run's measured results.
 
 ## Revised Phase 8: Review the final results
 
-With the virtual environment active and Phase 5 datasets ready, run `python -m src.evaluation.run_all_evaluation`. It reuses saved models and evaluation CSVs; only a task missing a required artifact is trained. If you trained Phase 6 before the final reporting update, the classifier runs once to save each candidate's test probabilities for the ROC and precision–recall curves.
+With the virtual environment active and Phase 5 datasets ready, run `python -m src.evaluation.run_all_evaluation --dc-inbound-only` for the detailed inbound comparison. It trains only the DC inbound models when their artifacts are missing. The full `python -m src.evaluation.run_all_evaluation` report also includes PO models; it reuses saved PO model artifacts and reports an error if one is missing rather than automatically training it.
 
 Open `reports/final_evaluation_report.md` for the measured tables, limitations, next experiments, and a walkthrough you can use in a technical discussion. Three figures to start with:
 
 - `reports/figures/delay_classifier_confusion_matrices.png`: count late orders caught and missed.
-- `reports/figures/dc_forecast_over_time.png`: compare the rule, ML, and posted cases for one DC/category.
+- `reports/figures/dc_models_actual_vs_predicted.png`: compare actual, CatBoost and Holt-Winters values for one DC/category.
 - `reports/figures/dc_zero_vs_nonzero.png`: see why wins on volume days can disappear overall.
 
-The charts use Matplotlib's headless Agg backend, so the commands save PNGs without opening windows. The generated report, figures, and models are local files, not included in Git. Notebook `03_model_experiments.ipynb` runs the same evaluation and displays the DC comparison.
+The charts use Matplotlib's headless Agg backend, so the commands save PNGs without opening windows. The generated report, figures, and models are local files, not included in Git. Notebooks are supplemental; use the command-line phases above for the current model-selection behavior.
 
 ### Fresh clone to first prediction (Windows PowerShell)
 
@@ -247,9 +249,12 @@ Generated datasets, forecasts, reports, charts, and trained artifacts are local 
 py -3.12 -m venv .venv
 $Python = ".\.venv\Scripts\python.exe"
 & $Python -m pip install -r requirements.txt
+& $Python main.py
 & $Python -m src.data_generation.generate_data
 & $Python -m src.validation.validate_data
+& $Python -m src.analysis.eda
 & $Python -m src.forecasting.baseline
+& $Python -m src.validation.validate_data --forecast-dir
 & $Python -m src.preprocessing.feature_engineering
 & $Python -m src.validation.validate_data --features-dir
 & $Python -m src.models.delay_classification
@@ -260,9 +265,10 @@ $Python = ".\.venv\Scripts\python.exe"
 & $Python -m src.evaluation.run_all_evaluation
 & $Python -m src.models.predict --task delay_classifier --n 5
 & $Python -m src.models.predict --task dc_inbound_forecaster --n 5
+& $Python -m unittest discover -s tests
 ```
 
-Stop and fix any command that reports an error before continuing. On later runs, skip the training commands to reload the existing `.joblib` files. Regenerate the models and evaluation CSVs together if you change the data or features.
+EDA is optional; remove its command if you only want the modeling workflow. Stop and fix any command that reports an error before continuing. On later runs, skip the training commands to reload the existing `.joblib` files. Regenerate the models and evaluation CSVs together if you change the data or features.
 
 ## Where things live
 
@@ -274,7 +280,7 @@ Stop and fix any command that reports an error before continuing. On later runs,
 | `src/data_generation/` | Produces fictional orders and shipments. |
 | `src/forecasting/` | Allocates visible cases, creates snapshots, checks capacity and scores the baseline. |
 | `src/preprocessing/` | Typed relational loading and chronological feature/target exports. |
-| `src/models/` | Trains and compares PO and DC candidates, and loads saved models for inference. |
+| `src/models/` | Trains CatBoost-only PO models, compares DC inbound CatBoost and Holt-Winters, and loads saved models for inference. |
 | `src/evaluation/` | Measures and compares how well the predictions work. |
 | `src/visualization/` | Turns results and errors into charts. |
 | `src/utils/` | Holds settings shared across the lab. |
@@ -315,9 +321,9 @@ The Python files in the future-phase folders are placeholders. Empty output fold
 | --- | --- |
 | pandas | Work with tables; for example, count orders by supplier. |
 | NumPy | Work with numerical arrays and generate reproducible synthetic values. |
-| scikit-learn | Prepare data, train baseline models such as Logistic Regression, and measure prediction quality. |
-| CatBoost | Try a tree-based model that can handle categories such as supplier IDs directly. |
-| XGBoost | Try another tree-based model to compare with the baseline. |
+| scikit-learn | Provide model pipelines, data utilities and prediction-quality metrics. |
+| CatBoost | Train the four PO models and the DC inbound feature-based candidate; it handles categories such as supplier IDs directly. |
+| XGBoost | Remains installed for historical experiment compatibility; the current training commands do not use it. |
 | Matplotlib | Draw charts, such as a histogram of delay days. |
 | Seaborn | Build statistical charts, such as a plot comparing delay distributions by transport mode. |
 | Joblib | Save and reload fitted models for later experiments. |

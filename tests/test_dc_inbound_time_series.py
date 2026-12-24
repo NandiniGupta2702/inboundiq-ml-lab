@@ -33,6 +33,7 @@ class DCInboundTimeSeriesTests(unittest.TestCase):
         values = 80 + dates.dayofweek * 5 + np.arange(len(dates)) * .2
         return pd.DataFrame({
             "dc_id": 1, "category_id": 2, "calendar_date": dates, "received_cases": values,
+            "available_at": dates + pd.Timedelta(days=1),
         })
 
     def test_seasonal_naive_uses_last_available_same_weekday_and_ignores_future_actuals(self):
@@ -60,6 +61,26 @@ class DCInboundTimeSeriesTests(unittest.TestCase):
             self.assertTrue(values.ge(0).all())
             self.assertEqual(values.iloc[0], values.iloc[2])
             self.assertEqual(values.iloc[1], values.iloc[3])
+
+    def test_receipt_days_not_posted_before_cutoff_are_excluded_from_history(self):
+        examples = self.example_frame().loc[lambda rows: rows.forecast_horizon.eq(1)]
+        actuals = self.daily_actuals()
+        cutoff = examples.prediction_at.iloc[0]
+        late_date = pd.Timestamp("2024-03-10")
+        late = actuals.calendar_date.eq(late_date)
+        actuals.loc[late, "available_at"] = cutoff + pd.Timedelta(days=1)
+        original = predict_time_series_candidates(examples, actuals, ("HoltWinters",))["HoltWinters"]
+
+        changed = actuals.copy()
+        changed.loc[late, "received_cases"] = 1_000_000
+        replay = predict_time_series_candidates(examples, changed, ("HoltWinters",))["HoltWinters"]
+
+        pd.testing.assert_series_equal(original, replay)
+
+    def test_missing_availability_timestamps_are_rejected(self):
+        actuals = self.daily_actuals().drop(columns="available_at")
+        with self.assertRaisesRegex(ValueError, "availability timestamps"):
+            predict_time_series_candidates(self.example_frame(), actuals, ("HoltWinters",))
 
 
 if __name__ == "__main__":

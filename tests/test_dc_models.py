@@ -10,9 +10,8 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from src.models.dc_inbound_forecast import ARTIFACT, RULE, breakdown, checked_splits, score_cases, train_dc
-from src.models.dc_inbound_time_series import TIME_SERIES_CANDIDATES
-from src.models.po_training import RUNS, Run
+from src.models.dc_inbound_forecast import ARTIFACT, CANDIDATES, RULE, breakdown, checked_splits, score_cases, train_dc
+from src.models.po_training import RUNS
 from src.models.predict import predict_examples
 from src.preprocessing.feature_engineering import CAPACITY, SPLITS, TASKS
 
@@ -68,23 +67,80 @@ class DCModelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "match the forecast date"):
             checked_splits(leaked, run)
 
-    def test_training_scores_unchanged_rule_and_predicts_from_saved_model(self):
+    def test_catboost_holt_winters_comparison_saves_both_predictions_and_selects_on_validation(self):
         with TemporaryDirectory() as directory:
             path = Path(directory)
             frame = self.examples()
             frame.to_csv(path / "ml_dc_inbound.csv", index=False)
-            run = Run("dc_inbound", ("LinearRegression", "RandomForest"))
-            def high_time_series_predictions(rows, daily_actuals, candidates=TIME_SERIES_CANDIDATES):
-                return {
-                    name: pd.Series(100.0, index=rows.index)
-                    for name in candidates
-                }
+            daily = pd.DataFrame(columns=[
+                "dc_id", "category_id", "calendar_date", "received_cases", "available_at",
+            ])
 
-            daily = pd.DataFrame(columns=["dc_id", "category_id", "calendar_date", "received_cases"])
-            with patch.dict(RUNS, {ARTIFACT: run}), \
+            def fit_catboost(data, model_task):
+                return (
+                    {"mock": "catboost"},
+                    pd.DataFrame({"iteration": [1], "learn_metric": [10.0], "validation_metric": [12.0]}),
+                    pd.DataFrame({
+                        "model": ["CatBoost"], "feature": [model_task.features[0]],
+                        "importance_mean": [1.0], "importance_std": [np.nan], "validation_rows": [len(data["validation"])],
+                    }),
+                    {
+                        "training_rows": len(data["train"]),
+                        "training_target_dates": data["train"].forecast_date.nunique(),
+                        "training_series": data["train"][["dc_id", "category_id"]].drop_duplicates().shape[0],
+                        "training_time_seconds": 0.1,
+                        "best_iteration": 1,
+                        "features": list(model_task.features),
+                        "configuration": {"iterations": 120},
+                    },
+                )
+
+            def fit_holt_winters(daily_actuals, validation_cutoff, training_rows):
+                self.assertTrue(daily_actuals.empty)
+                self.assertEqual(training_rows.category_id.nunique(), 3)
+                return (
+                    {
+                        "algorithm": "HoltWinters", "model_type": "time_series", "dataset": "dc_inbound",
+                        "configuration": {"seasonal_periods": 7}, "training_cutoff": validation_cutoff,
+                        "fitted_series_models": {}, "series_keys": [],
+                    },
+                    pd.DataFrame({
+                        "dc_id": [1] * 3, "category_id": [1, 2, 3],
+                        "training_observations": [40] * 3, "fit_seconds": [0.01] * 3,
+                    }),
+                    pd.DataFrame(columns=["dc_id", "category_id", "calendar_date", "actual_cases",
+                                          "level", "trend", "seasonal"]),
+                )
+
+            def predictions(rows, daily_actuals, candidates, diagnostics=None):
+                self.assertEqual(candidates, ("HoltWinters",))
+                self.assertTrue(daily_actuals.empty)
+                if diagnostics is not None:
+                    for _, origin in rows.drop_duplicates([
+                        "dc_id", "category_id", "forecast_date", "prediction_at", "forecast_horizon",
+                    ]).iterrows():
+                        diagnostics.append({
+                            "dc_id": origin.dc_id, "category_id": origin.category_id,
+                            "forecast_date": origin.forecast_date, "prediction_at": origin.prediction_at,
+                            "forecast_horizon": origin.forecast_horizon, "split": origin.split,
+                            "fit_seconds": 0.01, "training_observations": 40,
+                        })
+                values = rows.category_id.astype(int).map({1: 0.0, 2: 10.0, 3: 20.0})
+                if diagnostics is not None and rows.split.eq("test").all():
+                    values[:] = 1_000.0
+                return {"HoltWinters": values}
+
+            def catboost_predictions(model, features, classification=False):
+                self.assertEqual(model, {"mock": "catboost"})
+                self.assertFalse(classification)
+                return np.full(len(features), 100.0), None
+
+            with patch("src.models.dc_inbound_forecast.fit_catboost", side_effect=fit_catboost), \
+                    patch("src.models.dc_inbound_forecast.fit_holt_winters_artifacts",
+                          side_effect=fit_holt_winters), \
                     patch("src.models.dc_inbound_forecast.load_daily_actuals", return_value=daily), \
-                    patch("src.models.dc_inbound_forecast.predict_time_series_candidates",
-                          side_effect=high_time_series_predictions), \
+                    patch("src.models.dc_inbound_forecast.predict_time_series_candidates", side_effect=predictions), \
+                    patch("src.models.dc_inbound_forecast.predict_values", side_effect=catboost_predictions), \
                     redirect_stdout(StringIO()):
                 table = train_dc(path, path, path)
             test = frame.loc[frame.split.eq("test")]
@@ -92,56 +148,31 @@ class DCModelTests(unittest.TestCase):
             self.assertEqual(baseline.model, RULE)
             self.assertEqual(baseline.mae, np.abs(test.actual_cases - test.forecast_cases).mean())
             self.assertTrue(table.rows.eq(len(test)).all())
-            self.assertTrue({"validation_rmse", "validation_wmape", "validation_bias"} <= set(table.columns))
+            self.assertEqual(CANDIDATES, ("CatBoost", "HoltWinters"))
+            self.assertEqual(RUNS[ARTIFACT].candidates, ("CatBoost",))
+            self.assertEqual(table.loc[table.selected, "model"].item(), "HoltWinters")
+            self.assertLess(
+                table.loc[table.model.eq("CatBoost"), "mae"].item(),
+                table.loc[table.model.eq("HoltWinters"), "mae"].item(),
+            )
+            self.assertTrue({"validation_rmse", "validation_wmape", "validation_bias", "training_time_seconds"}
+                            <= set(table.columns))
             details = pd.read_csv(path / f"{ARTIFACT}_breakdown.csv")
             self.assertTrue(details.query("stage == 'all' and horizon == 'all' and population == 'nonzero'").rows.eq(8).all())
-            winner = table.loc[table.selected, "model"].item()
-            algorithm, target, sample = predict_examples(ARTIFACT, path, path, 3)
-            self.assertEqual((algorithm, target, len(sample)), (winner, "actual_cases", 3))
-            self.assertEqual(sample.rule_baseline.tolist(), [3, 8, 20])
-            self.assertTrue(sample.predicted.ge(0).all())
-
-    def test_selected_time_series_model_is_saved_and_used_for_inference(self):
-        class ConstantModel:
-            def predict(self, features):
-                return np.full(len(features), 100.0)
-
-        with TemporaryDirectory() as directory:
-            path = Path(directory)
-            frame = self.examples()
-            frame.to_csv(path / "ml_dc_inbound.csv", index=False)
-            run = Run("dc_inbound", ("LinearRegression", "RandomForest"))
-
-            def perfect_seasonal_prediction(rows, daily_actuals, candidates=TIME_SERIES_CANDIDATES):
-                values = rows.category_id.astype(str).map({"1": 0.0, "2": 10.0, "3": 20.0})
-                return {
-                    name: values if name == "SeasonalNaive" else pd.Series(100.0, index=rows.index)
-                    for name in candidates
-                }
-
-            def predict_saved_time_series(rows, daily_actuals, candidates):
-                return {
-                    name: rows.category_id.astype(str).map({"1": 0.0, "2": 10.0, "3": 20.0})
-                    for name in candidates
-                }
-
-            daily = pd.DataFrame(columns=["dc_id", "category_id", "calendar_date", "received_cases"])
-            fitted = (
-                {name: ConstantModel() for name in run.candidates},
-                {}, [], run.candidates[0],
-            )
-            with patch.dict(RUNS, {ARTIFACT: run}), \
-                    patch("src.models.dc_inbound_forecast.fit_candidates", return_value=fitted), \
-                    patch("src.models.dc_inbound_forecast.load_daily_actuals", return_value=daily), \
-                    patch("src.models.dc_inbound_forecast.predict_time_series_candidates",
-                          side_effect=perfect_seasonal_prediction), \
-                    redirect_stdout(StringIO()):
-                table = train_dc(path, path, path)
-
-            self.assertEqual(table.loc[table.selected, "model"].item(), "SeasonalNaive")
+            saved_predictions = pd.read_csv(path / f"{ARTIFACT}_predictions.csv")
+            self.assertEqual(set(saved_predictions.split), {"validation", "test"})
+            self.assertFalse(saved_predictions[["catboost_prediction", "holt_winters_prediction"]]
+                             .isna().any().any())
+            self.assertTrue({
+                "dc_id", "forecast_date", "category_id", "forecast_horizon", "actual_cases",
+                "rule_based_forecast", "catboost_prediction", "holt_winters_prediction",
+                "rule_based_error", "rule_based_absolute_error", "catboost_error", "holt_winters_error",
+            } <= set(saved_predictions.columns))
             with patch("src.models.predict.load_daily_actuals", return_value=daily), \
-                    patch("src.models.predict.predict_time_series_candidates",
-                          side_effect=predict_saved_time_series):
-                algorithm, _, sample = predict_examples(ARTIFACT, path, path, 3, path)
-            self.assertEqual(algorithm, "SeasonalNaive")
-            self.assertTrue(sample.predicted.eq(sample.actual).all())
+                    patch("src.models.predict.predict_values", side_effect=catboost_predictions), \
+                    patch("src.models.predict.predict_time_series_candidates", side_effect=predictions):
+                algorithm, target, sample = predict_examples(ARTIFACT, path, path, 3, path)
+            self.assertEqual((algorithm, target, len(sample)), ("HoltWinters", "actual_cases", 3))
+            self.assertEqual(sample.rule_baseline.tolist(), [3, 8, 20])
+            self.assertEqual(sample.predicted.tolist(), [0.0, 10.0, 20.0])
+            self.assertEqual(sample.rule_error.tolist(), [3, -2, 0])

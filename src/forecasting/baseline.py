@@ -14,15 +14,26 @@ from src.utils.config import PROCESSED_DATA_DIR, RAW_DATA_DIR
 from src.validation.schema import SOURCE_SCHEMAS
 
 HORIZONS = (1, 7)
-START = HISTORY_END - 100 * DAY
-END = HISTORY_END + 28 * DAY
+START = pd.Timestamp("2023-01-01")
+END = HISTORY_END - DAY
 VOLUME = [f"{bucket}_cases" for bucket in BUCKETS]
 ESTIMATES = [f"{bucket}_estimate_cases" for bucket in BUCKETS]
 
 
 def schedule(start, end):
-    """Sample matching target dates weekly; isolate stage effects at the same cutoff."""
-    targets = pd.date_range(start, end, freq="7D")
+    """Sample monthly dates for multi-year backtests and weekly dates for short custom runs."""
+    start, end = pd.Timestamp(start).normalize(), pd.Timestamp(end).normalize()
+    if start > end:
+        raise ValueError("Forecast schedule start must not be after its end.")
+    if (end - start).days >= 365:
+        month_starts = pd.date_range(start=start.to_period("M").start_time,
+                                     end=end.to_period("M").start_time, freq="MS")
+        targets = month_starts + pd.Timedelta(days=14)
+        targets = targets[(targets >= start) & (targets <= end)]
+    else:
+        targets = pd.date_range(start, end, freq="7D")
+    if targets.empty:
+        raise ValueError("Forecast schedule contains no target dates.")
     rows = sorted((target - lag * DAY + pd.Timedelta(hours=18), lag, STAGES.index(stage), target, stage)
                   for target, lag, stage in product(targets, HORIZONS, STAGES))
     snapshots = pd.DataFrame(rows, columns=["forecast_created_at", "forecast_horizon", "_order", "forecast_date", "stage"])
@@ -42,9 +53,13 @@ def aggregate(ledger, history, grid, target):
     result[VOLUME] = result[VOLUME].astype("Int64").fillna(0)
     columns = [*ESTIMATES, "run_rate"]
     result[columns] = result[columns].astype(float).fillna(0)
-    result["raw_forecast_cases"] = result[ESTIMATES].sum(axis=1)
-    result["confirmed_percentage"] = ((result.acknowledged_estimate_cases + result.shipped_estimate_cases)
-                                      / result.raw_forecast_cases.replace(0, np.nan)).fillna(0)
+    # Stabilize fractional case sums before CSV replay and downstream bias feedback.
+    result[ESTIMATES] = result[ESTIMATES].round(8)
+    result["raw_forecast_cases"] = result[ESTIMATES].sum(axis=1).round(8)
+    result["confirmed_percentage"] = (
+        (result.acknowledged_estimate_cases + result.shipped_estimate_cases)
+        / result.raw_forecast_cases.replace(0, np.nan)
+    ).fillna(0).clip(0, 1)
     return result
 
 
@@ -52,9 +67,13 @@ def adjust_for_bias(frame, past):
     frame = frame.join(past, how="left")
     eligible = frame.count_scored.ge(4) & frame.actual_sum.gt(0) & frame.raw_sum.gt(0)
     factor = (frame.actual_sum.astype(float) / frame.raw_sum.astype(float)).where(eligible, 1).clip(.75, 1.25)
-    frame["bias_adjustment_cases"] = frame.raw_forecast_cases * (factor - 1)
-    frame["forecast_cases"] = frame.raw_forecast_cases + frame.bias_adjustment_cases
+    frame["forecast_cases"] = frame.raw_forecast_cases * factor
+    # Half-case forecasts remain useful while keeping residuals exactly comparable after CSV parsing.
+    frame["forecast_cases"] = (frame.forecast_cases * 2).round() / 2
+    frame["bias_adjustment_cases"] = frame.forecast_cases - frame.raw_forecast_cases
     frame["feedback_available_at"] = frame.feedback_available_at.where(eligible)
+    frame["bias_adjustment_cases"] = frame.bias_adjustment_cases.round(8)
+    frame["forecast_cases"] = frame.forecast_cases.round(8)
     return frame.drop(columns=["count_scored", "actual_sum", "raw_sum"])
 
 

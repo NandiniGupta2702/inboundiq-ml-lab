@@ -1,4 +1,4 @@
-"""Fit model candidates on the Phase 5 splits and save validation-selected pipelines."""
+"""Fit CatBoost on the Phase 5 PO splits and save trained pipelines."""
 
 import argparse
 from dataclasses import dataclass
@@ -8,18 +8,13 @@ import joblib
 import numpy as np
 import pandas as pd
 from catboost import CatBoostClassifier, CatBoostRegressor
-from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestClassifier, RandomForestRegressor
-from sklearn.impute import SimpleImputer
 from sklearn.inspection import permutation_importance
-from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, StandardScaler
+from sklearn.preprocessing import FunctionTransformer
 from threadpoolctl import threadpool_limits
-from xgboost import XGBClassifier, XGBRegressor
 
 from src.evaluation.classification_metrics import classification_scores
-from src.evaluation.model_comparison import comparison_table, select_model
+from src.evaluation.model_comparison import comparison_table
 from src.evaluation.regression_metrics import regression_scores
 from src.preprocessing.feature_engineering import SPLITS, TASKS
 from src.utils.config import EVALUATION_RESULTS_DIR, MODELS_DIR, PROCESSED_DATA_DIR, RANDOM_SEED
@@ -28,12 +23,21 @@ CATEGORICAL = {"supplier_id", "supplier_country", "planner_id", "dc_id", "catego
                "carrier_id", "carrier_type", "stage"}
 MISSING = "__missing__"
 THREADS = 2
+CATBOOST_CONFIG = {
+    "iterations": 120,
+    "depth": 5,
+    "learning_rate": 0.08,
+    "random_seed": RANDOM_SEED,
+    "thread_count": THREADS,
+    "verbose": False,
+    "allow_writing_files": False,
+}
 
 
 @dataclass(frozen=True)
 class Run:
     dataset: str
-    candidates: tuple[str, ...]
+    candidates: tuple[str, ...] = ("CatBoost",)
 
     @property
     def classification(self):
@@ -41,11 +45,11 @@ class Run:
 
 
 RUNS = {
-    "delay_classifier": Run("delay_classification", ("LogisticRegression", "RandomForest", "CatBoost", "XGBoost")),
-    "delay_regressor": Run("delay_regression", ("RandomForest", "CatBoost", "XGBoost", "HistGradientBoosting")),
-    "quantity_regressor": Run("quantity_prediction", ("LinearRegression", "RandomForest", "CatBoost", "XGBoost")),
-    "eta_regressor": Run("eta_prediction", ("LinearRegression", "RandomForest", "HistGradientBoosting", "CatBoost", "XGBoost")),
-    "dc_inbound_forecaster": Run("dc_inbound", ("LinearRegression", "RandomForest", "HistGradientBoosting", "CatBoost", "XGBoost")),
+    "delay_classifier": Run("delay_classification"),
+    "delay_regressor": Run("delay_regression"),
+    "quantity_regressor": Run("quantity_prediction"),
+    "eta_regressor": Run("eta_prediction"),
+    "dc_inbound_forecaster": Run("dc_inbound"),
 }
 
 
@@ -89,42 +93,12 @@ def catboost_frame(frame, categories):
 
 
 def pipeline(name, features, classification):
+    if name != "CatBoost":
+        raise ValueError(f"Only CatBoost is supported for PO model training, not {name}.")
     categorical = [column for column in features if column in CATEGORICAL]
-    numerical = [column for column in features if column not in CATEGORICAL]
-    if name == "CatBoost":
-        model = CatBoostClassifier if classification else CatBoostRegressor
-        prepare = FunctionTransformer(catboost_frame, kw_args={"categories": categorical})
-        estimator = model(iterations=120, depth=5, learning_rate=.08, random_seed=RANDOM_SEED,
-                          thread_count=THREADS, verbose=False, allow_writing_files=False, cat_features=categorical)
-        return Pipeline([("prepare", prepare), ("estimator", estimator)])
-
-    numeric_steps = [("missing", SimpleImputer(strategy="median", keep_empty_features=True))]
-    if name in ("LogisticRegression", "LinearRegression"):
-        numeric_steps.append(("scale", StandardScaler()))
-    dense = name == "HistGradientBoosting"
-    prepare = ColumnTransformer([
-        ("numeric", Pipeline(numeric_steps), numerical),
-        ("category", Pipeline([("missing", SimpleImputer(strategy="constant", fill_value=MISSING)),
-                               ("one_hot", OneHotEncoder(handle_unknown="ignore", sparse_output=not dense))]),
-         categorical),
-    ], sparse_threshold=0 if dense else 1)
-
-    if name == "LogisticRegression":
-        estimator = LogisticRegression(max_iter=500, random_state=RANDOM_SEED)
-    elif name == "LinearRegression":
-        estimator = LinearRegression()
-    elif name == "RandomForest":
-        model = RandomForestClassifier if classification else RandomForestRegressor
-        estimator = model(n_estimators=80, max_depth=12, min_samples_leaf=5, n_jobs=THREADS, random_state=RANDOM_SEED)
-    elif name == "XGBoost":
-        model = XGBClassifier if classification else XGBRegressor
-        estimator = model(n_estimators=100, max_depth=4, learning_rate=.08, tree_method="hist",
-                          n_jobs=THREADS, random_state=RANDOM_SEED)
-    elif name == "HistGradientBoosting":
-        estimator = HistGradientBoostingRegressor(max_iter=80, max_leaf_nodes=15, early_stopping=False,
-                                                   random_state=RANDOM_SEED)
-    else:
-        raise ValueError(f"Unknown estimator: {name}")
+    model = CatBoostClassifier if classification else CatBoostRegressor
+    prepare = FunctionTransformer(catboost_frame, kw_args={"categories": categorical})
+    estimator = model(**CATBOOST_CONFIG, cat_features=categorical)
     return Pipeline([("prepare", prepare), ("estimator", estimator)])
 
 
@@ -162,19 +136,14 @@ def importance_rows(model, frame, task, run, name):
     ]
 
 
-def fit_candidates(run, data):
+def fit_catboost(run, data):
     task = TASKS[run.dataset]
-    trained, validation = {}, {}
-    importance = []
     with threadpool_limits(limits=THREADS):
-        for name in run.candidates:
-            model = pipeline(name, task.features, run.classification)
-            model.fit(data["train"][list(task.features)], data["train"][task.target])
-            trained[name] = model
-            validation[name] = predict_scores(model, data["validation"], task, run)
-            if name in ("RandomForest", "CatBoost", "XGBoost", "HistGradientBoosting"):
-                importance.extend(importance_rows(model, data["validation"], task, run, name))
-    return trained, validation, importance, select_model(validation, run.classification)
+        model = pipeline("CatBoost", task.features, run.classification)
+        model.fit(data["train"][list(task.features)], data["train"][task.target])
+        validation = predict_scores(model, data["validation"], task, run)
+    importance = importance_rows(model, data["validation"], task, run, "CatBoost")
+    return model, validation, importance
 
 
 def save_artifacts(artifact_name, models_dir, results_dir, model, winner, table, importance, *,
@@ -202,33 +171,32 @@ def train_and_save(artifact_name, data_dir, models_dir, results_dir):
     run = RUNS[artifact_name]
     task = TASKS[run.dataset]
     data = split_examples(read_examples(data_dir, run), run)
-    trained, validation, importance, winner = fit_candidates(run, data)
+    model, validation_score, importance = fit_catboost(run, data)
+    winner = "CatBoost"
     held_out = data["test"]
     curve_rows = []
     with threadpool_limits(limits=THREADS):
-        test = {}
-        for name, model in trained.items():
-            if run.classification:
-                _, probability = predict_values(model, held_out[list(task.features)], True)
-                test[name] = classification_scores(held_out[task.target], probability)
-                curve_rows.append(held_out[list(task.keys)].assign(
-                    model=name, actual=held_out[task.target], probability_late=probability,
-                ))
-            else:
-                test[name] = predict_scores(model, held_out, task, run)
+        if run.classification:
+            _, probability = predict_values(model, held_out[list(task.features)], True)
+            test = {"CatBoost": classification_scores(held_out[task.target], probability)}
+            curve_rows.append(held_out[list(task.keys)].assign(
+                model=winner, actual=held_out[task.target], probability_late=probability,
+            ))
+        else:
+            test = {"CatBoost": predict_scores(model, held_out, task, run)}
     metric = "f1" if run.classification else "mae"
-    table = comparison_table(validation, test, winner, run.candidates[0], metric)
-    save_artifacts(artifact_name, models_dir, results_dir, trained[winner], winner, table, importance)
+    table = comparison_table({"CatBoost": validation_score}, test, winner, "", metric)
+    save_artifacts(artifact_name, models_dir, results_dir, model, winner, table, importance)
     if curve_rows:
         pd.concat(curve_rows).to_csv(results_dir / f"{artifact_name}_test_scores.csv", index=False)
     print("Rows: " + ", ".join(f"{key}={len(value):,}" for key, value in data.items()))
     print(table.to_string(index=False, float_format=lambda value: f"{value:.4f}"))
-    print(f"Saved {winner} (selected by validation {metric}) as {artifact_name}.joblib.")
+    print(f"Saved {winner} as {artifact_name}.joblib.")
     return table
 
 
 def main(artifact_name):
-    parser = argparse.ArgumentParser(description=f"Train and compare models for {artifact_name}.")
+    parser = argparse.ArgumentParser(description=f"Train CatBoost for {artifact_name}.")
     parser.add_argument("--data-dir", type=Path, default=PROCESSED_DATA_DIR)
     parser.add_argument("--models-dir", type=Path, default=MODELS_DIR)
     parser.add_argument("--results-dir", type=Path, default=EVALUATION_RESULTS_DIR)

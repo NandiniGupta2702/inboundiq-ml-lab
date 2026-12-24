@@ -1,11 +1,25 @@
 """Leakage-safe univariate time-series candidates for DC inbound forecasting."""
 
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 import pandas as pd
 
 TIME_SERIES_CANDIDATES = ("SeasonalNaive", "HoltWinters", "SARIMAX", "Prophet")
+HOLT_WINTERS_CANDIDATES = ("HoltWinters",)
+HOLT_WINTERS_CONFIG = {
+    "trend": "add",
+    "damped_trend": True,
+    "seasonal": "add",
+    "seasonal_periods": 7,
+    "initialization_method": "estimated",
+    "optimized": False,
+    "smoothing_level": 0.2,
+    "smoothing_trend": 0.05,
+    "smoothing_seasonal": 0.1,
+    "damping_trend": 0.98,
+}
 ORIGIN_COLUMNS = ("dc_id", "category_id", "forecast_date", "prediction_at", "forecast_horizon")
 
 
@@ -16,8 +30,28 @@ def load_daily_actuals(raw_dir: Path) -> pd.DataFrame:
         usecols=["dc_id", "category_id", "calendar_date", "received_cases"],
         parse_dates=["calendar_date"],
     )
+    receipts = pd.read_csv(
+        Path(raw_dir) / "goods_receipts.csv",
+        usecols=["po_line_id", "dc_id", "receipt_date", "posted_at"],
+        parse_dates=["receipt_date", "posted_at"],
+    )
+    lines = pd.read_csv(
+        Path(raw_dir) / "purchase_order_lines.csv",
+        usecols=["po_line_id", "category_id"],
+    )
+    last_posted = receipts.merge(lines, on="po_line_id", validate="many_to_one").groupby(
+        ["dc_id", "category_id", "receipt_date"], as_index=False,
+    ).posted_at.max().rename(columns={"receipt_date": "calendar_date"})
+    actuals = actuals.merge(
+        last_posted, on=["dc_id", "category_id", "calendar_date"], how="left", validate="one_to_one",
+    )
+    actuals["available_at"] = actuals.posted_at.fillna(
+        actuals.calendar_date + pd.Timedelta(days=1),
+    )
     if actuals[["dc_id", "category_id", "calendar_date", "received_cases"]].isna().any().any():
         raise ValueError(f"{path.name} contains missing identifiers, dates, or receipt quantities.")
+    if actuals.available_at.isna().any():
+        raise ValueError(f"{path.name} has daily rows without an availability timestamp.")
     if actuals.duplicated(["dc_id", "category_id", "calendar_date"]).any():
         raise ValueError(f"{path.name} contains duplicate DC/category/date rows.")
     if actuals.received_cases.lt(0).any():
@@ -25,24 +59,54 @@ def load_daily_actuals(raw_dir: Path) -> pd.DataFrame:
     return actuals
 
 
-def _holt_winters(history: pd.Series, steps: int) -> float:
+def fit_holt_winters(history: pd.Series):
     from statsmodels.tsa.holtwinters import ExponentialSmoothing
 
-    fitted = ExponentialSmoothing(
+    return ExponentialSmoothing(
         history.astype(float),
-        trend="add",
-        damped_trend=True,
-        seasonal="add",
-        seasonal_periods=7,
-        initialization_method="estimated",
+        trend=HOLT_WINTERS_CONFIG["trend"],
+        damped_trend=HOLT_WINTERS_CONFIG["damped_trend"],
+        seasonal=HOLT_WINTERS_CONFIG["seasonal"],
+        seasonal_periods=HOLT_WINTERS_CONFIG["seasonal_periods"],
+        initialization_method=HOLT_WINTERS_CONFIG["initialization_method"],
     ).fit(
-        optimized=False,
-        smoothing_level=.2,
-        smoothing_trend=.05,
-        smoothing_seasonal=.1,
-        damping_trend=.98,
+        optimized=HOLT_WINTERS_CONFIG["optimized"],
+        smoothing_level=HOLT_WINTERS_CONFIG["smoothing_level"],
+        smoothing_trend=HOLT_WINTERS_CONFIG["smoothing_trend"],
+        smoothing_seasonal=HOLT_WINTERS_CONFIG["smoothing_seasonal"],
+        damping_trend=HOLT_WINTERS_CONFIG["damping_trend"],
     )
-    return float(fitted.forecast(steps).iloc[-1])
+
+
+def _holt_winters(history: pd.Series, steps: int, diagnostics=None, origin=None) -> float:
+    started = perf_counter()
+    fitted = fit_holt_winters(history)
+    elapsed = perf_counter() - started
+    value = float(fitted.forecast(steps).iloc[-1])
+    if diagnostics is not None:
+        diagnostics.append({
+            **(origin or {}),
+            "fit_seconds": elapsed,
+            "training_observations": len(history),
+            "history_start": history.index[0],
+            "history_end": history.index[-1],
+        })
+    return value
+
+
+def visible_history(series: pd.DataFrame, prediction_at: pd.Timestamp) -> pd.Series:
+    history_end = prediction_at.normalize() - pd.Timedelta(days=1)
+    candidate = series.loc[:history_end]
+    not_visible = candidate.index[candidate.available_at.ge(prediction_at)]
+    if len(not_visible):
+        history_end = not_visible.min() - pd.Timedelta(days=1)
+        candidate = candidate.loc[:history_end]
+    if candidate.empty:
+        raise ValueError("No complete daily receipt history is available before the snapshot cutoff.")
+    history = candidate.received_cases.asfreq("D")
+    if history.empty or history.index[-1] != history_end or history.isna().any():
+        raise ValueError(f"Daily receipt history must be complete through {history_end.date()}.")
+    return history.astype(float)
 
 
 def _sarimax(history: pd.Series, steps: int) -> float:
@@ -77,27 +141,22 @@ def _prophet(history: pd.Series, steps: int) -> float:
     return float(forecast.yhat.iloc[-1])
 
 
-def _forecast_one(name: str, series: pd.Series, target_date: pd.Timestamp,
-                  prediction_at: pd.Timestamp, horizon: int) -> float:
+def _forecast_one(name: str, series: pd.DataFrame, target_date: pd.Timestamp,
+                  prediction_at: pd.Timestamp, horizon: int, diagnostics=None, origin=None) -> float:
     if (target_date - prediction_at.normalize()).days != horizon:
         raise ValueError("Time-series forecast horizon does not match the T-1/T-7 prediction cutoff.")
-    history_end = prediction_at.normalize() - pd.Timedelta(days=1)
-    history = series.loc[:history_end].asfreq("D")
-    if history.empty or history.index[-1] != history_end:
-        raise ValueError(
-            f"Daily actual history for {name} must be complete through {history_end.date()}."
-        )
+    history = visible_history(series, prediction_at)
     if len(history) < 28 or history.isna().any():
         raise ValueError(f"Time-series candidates need at least 28 complete daily observations ({name}).")
-    steps = (target_date - history_end).days
-    if steps != horizon + 1:
-        raise ValueError("Time-series models must forecast from the last completed day to the same target date.")
+    steps = (target_date - history.index[-1]).days
+    if steps < horizon + 1:
+        raise ValueError("Time-series history extends beyond the forecast cutoff.")
 
     if name == "SeasonalNaive":
         prior_same_weekday = target_date - pd.Timedelta(days=7 * ((horizon + 7) // 7))
         value = float(history.loc[prior_same_weekday])
     elif name == "HoltWinters":
-        value = _holt_winters(history, steps)
+        value = _holt_winters(history, steps, diagnostics, origin)
     elif name == "SARIMAX":
         value = _sarimax(history, steps)
     elif name == "Prophet":
@@ -113,6 +172,7 @@ def predict_time_series_candidates(
     examples: pd.DataFrame,
     daily_actuals: pd.DataFrame,
     candidates: tuple[str, ...] = TIME_SERIES_CANDIDATES,
+    diagnostics: list[dict] | None = None,
 ) -> dict[str, pd.Series]:
     required = set(ORIGIN_COLUMNS)
     if not required.issubset(examples.columns):
@@ -124,10 +184,13 @@ def predict_time_series_candidates(
 
     actuals = daily_actuals.copy()
     actuals["calendar_date"] = pd.to_datetime(actuals.calendar_date, format="ISO8601")
+    if "available_at" not in actuals:
+        raise ValueError("Daily actuals must include availability timestamps for leakage-safe backtests.")
+    actuals["available_at"] = pd.to_datetime(actuals.available_at, format="ISO8601")
     actuals["dc_id"] = actuals.dc_id.astype(str)
     actuals["category_id"] = actuals.category_id.astype(str)
     series_by_key = {
-        (dc_id, category_id): rows.set_index("calendar_date").received_cases.sort_index().astype(float)
+        (dc_id, category_id): rows.set_index("calendar_date")[["received_cases", "available_at"]].sort_index()
         for (dc_id, category_id), rows in actuals.groupby(["dc_id", "category_id"], sort=False)
     }
     origins = examples.copy()
@@ -147,7 +210,16 @@ def predict_time_series_candidates(
         cutoff = pd.Timestamp(prediction_at)
         for name in candidates:
             try:
-                value = _forecast_one(name, series, target_date, cutoff, int(horizon))
+                origin = {
+                    "dc_id": int(dc_id),
+                    "category_id": int(category_id),
+                    "forecast_date": target_date,
+                    "prediction_at": cutoff,
+                    "forecast_horizon": int(horizon),
+                }
+                if "split" in origins:
+                    origin["split"] = origins.iloc[row_positions[0]].split
+                value = _forecast_one(name, series, target_date, cutoff, int(horizon), diagnostics, origin)
             except (KeyError, RuntimeError, ValueError) as error:
                 raise ValueError(
                     f"{name} failed for DC {dc_id}, category {category_id}, "

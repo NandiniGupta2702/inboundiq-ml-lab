@@ -7,9 +7,9 @@ from tempfile import TemporaryDirectory
 import pandas as pd
 
 from src.data_generation.generate_data import HISTORY_END, generate_inbound_tables
-from src.forecasting.baseline import build_forecasts, schedule
+from src.forecasting.baseline import END, START, build_forecasts, schedule
 from src.forecasting.ledger import appointment_details, build_ledger, open_buckets
-from src.validation.validate_data import validate_data
+from src.validation.validate_data import Report, load_tables, validate_data
 
 
 class ForecastTests(unittest.TestCase):
@@ -24,6 +24,20 @@ class ForecastTests(unittest.TestCase):
             )
             self.assertEqual((ordered.item(), confirmed.item()), expected)
             self.assertEqual(ordered.item() + confirmed.item() + transit + received, 1000)
+
+    def test_default_backtest_samples_each_month_across_normal_and_peak_periods(self):
+        snapshots = schedule(START, END)
+        targets = pd.DatetimeIndex(snapshots.forecast_date.unique()).sort_values()
+
+        self.assertEqual(len(targets), 36)
+        self.assertTrue((targets.day == 15).all())
+        self.assertEqual(set(targets.month), set(range(1, 13)))
+        self.assertEqual(set(targets.year), {2023, 2024, 2025})
+        self.assertEqual(len(snapshots), 36 * 2 * 4)
+        self.assertEqual(set(snapshots.forecast_horizon), {1, 7})
+        self.assertEqual(set(snapshots.stage), {"planning", "confirmation", "shipment", "dock"})
+        self.assertEqual(schedule(pd.Timestamp("2024-11-04"), pd.Timestamp("2024-11-18"))
+                         .forecast_date.nunique(), 3)
 
     def test_partial_conversion_is_available_strictly_before_cutoff(self):
         tables = dict(self.tables)
@@ -97,15 +111,18 @@ class ForecastTests(unittest.TestCase):
 
     def test_outputs_reconcile_and_detect_wrong_actual(self):
         start = pd.Timestamp("2024-12-23")
-        outputs = build_forecasts(self.tables, start, pd.Timestamp("2025-01-06"))
-        accuracy = outputs["forecast_accuracy"]
-        self.assertEqual(set(accuracy.lag_days), {1, 7})
-        self.assertTrue(accuracy.forecast_date.lt(HISTORY_END).all())
-        self.assertTrue(accuracy.loc[accuracy.actual_cases.eq(0), "mape"].isna().all())
         with TemporaryDirectory() as source, TemporaryDirectory() as derived:
             raw, forecasts = Path(source), Path(derived)
             for name, frame in self.tables.items():
                 frame.to_csv(raw / f"{name}.csv", index=False)
+            # The command-line forecast consumes parsed CSV values; replay from those same
+            # values so longer backtests do not amplify serialization roundoff in feedback.
+            source_tables = load_tables(raw, Report())
+            outputs = build_forecasts(source_tables, start, pd.Timestamp("2025-01-06"))
+            accuracy = outputs["forecast_accuracy"]
+            self.assertEqual(set(accuracy.lag_days), {1, 7})
+            self.assertTrue(accuracy.forecast_date.lt(HISTORY_END).all())
+            self.assertTrue(accuracy.loc[accuracy.actual_cases.eq(0), "mape"].isna().all())
             for name, frame in outputs.items():
                 frame.to_csv(forecasts / f"{name}.csv", index=False)
             report = validate_data(raw, forecasts)
